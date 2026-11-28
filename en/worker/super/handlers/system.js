@@ -1,3 +1,4 @@
+import { describeSiteAccessState } from "../../site-access-gate.js";
 import { getSiteContext } from "../../site-context.js";
 import { SUPER_API_VERSION, getCapabilities } from "../capabilities.js";
 import { fail, ok } from "./helpers.js";
@@ -24,7 +25,9 @@ export async function handleHandshake(request, env) {
 export async function handleHealth(request, env) {
   try {
     await env.DB.prepare("SELECT 1").first();
-    return ok({ status: "online" });
+    // Additive: what the public serve gate sees right now, so a site answering 503 can be explained (control plane reads this).
+    const site_access = await describeSiteAccessState(env).catch(() => null);
+    return ok({ status: "online", site_access });
   } catch (error) {
     return fail("database_unavailable", 503);
   }

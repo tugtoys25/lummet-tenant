@@ -42,3 +42,30 @@ test("a failing database read is not retried on every request", async () => {
   for (let i = 0; i < 10; i++) assert.equal(await siteAccessResponse(new Request("https://site.test/en"), env, 2_000_000 + i * 50), null);
   assert.equal(reads, 1);
 });
+
+import { describeSiteAccessState } from "../worker/site-access-gate.js";
+test("a blocked response says which state it is and how long it can last", async () => {
+  resetSiteAccessCacheForTests();
+  const now = Date.now();
+  const r = await siteAccessResponse(new Request("https://site.test/"), envFor(await record("suspended", now - 60000)), now);
+  assert.equal(r.status, 503);
+  assert.equal(r.headers.get("x-lummet-access"), "suspended");
+  assert.equal(r.headers.get("x-lummet-access-expires"), "540");
+  assert.doesNotMatch(await r.text(), /suspended|closed|generation/i, "the public page stays neutral");
+});
+test("diagnostics: a valid fresh suspension is reported as blocking, without the signature", async () => {
+  const d = await describeSiteAccessState(envFor(await record("suspended", Date.now() - 1000, 7)));
+  assert.equal(d.blocking, true); assert.equal(d.state, "suspended"); assert.equal(d.generation, 7); assert.equal(d.signature_valid, true); assert.equal(d.problem, null);
+  assert.ok(!JSON.stringify(d).includes("signature\":\""));
+});
+test("diagnostics: no row, bad signature, expired and an unreadable database are told apart", async () => {
+  const none = { SUPER_API_SECRET: "test-secret", DB: { prepare() { return { async first() { return null; } }; } } };
+  assert.deepEqual((await describeSiteAccessState(none)).problem, null);
+  assert.equal((await describeSiteAccessState(none)).present, false);
+  const bad = await record("suspended"); bad.signature = "00".repeat(32);
+  const b = await describeSiteAccessState(envFor(bad));
+  assert.equal(b.problem, "bad_signature"); assert.equal(b.blocking, false);
+  const e = await describeSiteAccessState(envFor(await record("closed", Date.now() - 700000)));
+  assert.equal(e.problem, "expired"); assert.equal(e.blocking, false);
+  assert.equal((await describeSiteAccessState(envFor(null, { throwRead: true }))).problem, "unreadable");
+});
