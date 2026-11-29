@@ -68,7 +68,7 @@ const EPOCH_KEY = "pc:epoch";
 
 // Query parameters that only say where a visitor came from. No page changes with them, so they must neither stop a page
 // from being cached nor make a copy of it (a campaign visitor used to wait for a full render on every single visit).
-const TRACKING_PARAM = /^(?:utm_[a-z0-9_]+|gclid|gbraid|wbraid|dclid|gad_source|fbclid|msclkid|ttclid|twclid|yclid|igshid|li_fat_id|mc_cid|mc_eid|_ga|_gl|srsltid|epik)$/i;
+const TRACKING_PARAM = /^(?:utm_[a-z0-9_]+|gclid|gbraid|wbraid|dclid|gad_source|fbclid|msclkid|ttclid|twclid|yclid|igshid|li_fat_id|mc_cid|mc_eid|_ga|_gl|srsltid|epik|_lv)$/i;
 
 /** "" or "?partial=1" when the query string allows caching (tracking parameters ignored), else null. */
 export function cacheSearch(url) {

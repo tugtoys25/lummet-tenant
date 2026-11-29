@@ -8,6 +8,7 @@ import { recordSample } from "./perf.js";
 import { withTenantCsp } from "./security-headers.js";
 import { recordError } from "./newsroom-safety.js";
 import { withUrlLayout } from "./url-layout.js";
+import { adsFront, adsInject } from "./ads/integration.js";
 
 // ==========================================================
 // MAINTENANCE FALLBACK WRAPPER
@@ -54,7 +55,10 @@ async function handle(request, env, ctx) {
 
 export default {
   async fetch(request, env, ctx) {
-    return withUrlLayout(request, env, (req) => handle(req, env, ctx));
+    // Partner Ads (off unless ADS_BASE_URL, ADS_INTEGRATION_ID and ADS_SECRET are all set): tracking links, /ads/sdk.js, /ads/collect.
+    const ads = await adsFront(request, env, ctx);
+    if (ads) return ads;
+    return adsInject(request, env, await withUrlLayout(request, env, (req) => handle(req, env, ctx)));
   },
 
   async scheduled(event, env, ctx) {
