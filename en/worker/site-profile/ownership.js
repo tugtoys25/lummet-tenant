@@ -122,6 +122,7 @@ export const NOT_SETTING_KEYS = {
   footer_support: "A menu location, not a setting.", footer_legal: "A menu location, not a setting.",
   footer_compliance: "A form field assembled by settings-ux.js from compliance rows; stored through the footer fields.",
   site_access_gate_fail_open: "A log message name in site-access-gate.js.",
+  site_access_gate_blocking: "A log message name in site-access-gate.js.",
   site_setup: "A control plane route id.", site_config_export: "A control plane route id.", site_system: "A control plane route id.",
   site_access_state: "A control plane route id.",
 };
