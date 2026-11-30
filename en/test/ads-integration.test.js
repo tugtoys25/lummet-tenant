@@ -3,13 +3,17 @@
 // repository's test/adnet-interop.test.js, which runs this file's code against it).
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { adsConfig, adsFront, adsInject, callAds } from '../worker/ads/integration.js';
+import { createHmac } from 'node:crypto';
+import { adsConfig, adsFront, adsInject, callAds, ipKey, tokenLooksValid, allow, takeFailures } from '../worker/ads/integration.js';
 import { ADS_SDK_JS } from '../worker/ads/sdk.js';
 
 const ENV = { ADS_BASE_URL: 'https://ads.example.net', ADS_INTEGRATION_ID: '11111111-2222-3333-4444-555555555555', ADS_SECRET: 's'.repeat(64) };
 const O = 'https://level.casino';
 const stub = (answer, calls = []) => async (url, init) => { calls.push({ url, init }); return answer instanceof Error ? Promise.reject(answer) : new Response(JSON.stringify(answer), { status: answer.__status || 200 }); };
 const req = (path, init = {}) => new Request(O + path, init);
+// a visit token as lummet-ads makes it: base64url(payload) + '.' + HMAC-SHA256(secret, 'adnet-token\n' + payload)
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+const mkToken = (vid = 'visit-1', { kid = ENV.ADS_INTEGRATION_ID, secret = ENV.ADS_SECRET, exp = Date.now() + 15 * 60 * 1000 } = {}) => { const payload = b64({ v: 1, vid, kid, exp }); return `${payload}.${createHmac('sha256', secret).update(`adnet-token\n${payload}`).digest('hex')}`; };
 
 describe('configuration', () => {
   test('off unless all three settings are present and valid', async () => {
@@ -73,18 +77,55 @@ describe('browser script and collect endpoint', () => {
     assert.ok(ADS_SDK_JS.includes('sessionStorage'), 'the tab-scoped token is the only thing kept');
   });
   test('a page-load message is forwarded as a signed event; anything else is refused', async () => {
-    const calls = []; const pending = [];
+    const calls = []; const pending = []; const TOK = mkToken('visit-main');
     const post = (body, headers = {}) => adsFront(req('/ads/collect', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body), headers: { Origin: O, ...headers } }), ENV, { waitUntil: (p) => pending.push(p) }, stub({ success: true }, calls));
-    assert.equal((await post({ token: 'a.b', event: 'load' })).status, 204);
+    assert.equal((await post({ token: TOK, event: 'load' })).status, 204);
     await Promise.all(pending);
-    assert.equal((await post({ token: 'a.b', events: [{ t: 'engage', visible_ms: 12000.7, scroll_pct: 150, interactions: 3, text: 'secret' }, { t: 'pv' }] })).status, 204); await Promise.all(pending);
+    assert.equal((await post({ token: TOK, events: [{ t: 'engage', visible_ms: 12000.7, scroll_pct: 150, interactions: 3, text: 'secret' }, { t: 'pv' }] })).status, 204); await Promise.all(pending);
     const eng = JSON.parse(calls.filter((c) => c.url.endsWith('/v1/events')).pop().init.body).events;
     assert.deepEqual(eng, [{ t: 'engage', visible_ms: 12000, scroll_pct: 100, interactions: 3 }, { t: 'pv' }], 'values clamped, unknown fields dropped');
     const fwd = JSON.parse(calls.find((c) => c.url.endsWith('/v1/events')).init.body);
-    assert.deepEqual({ token: fwd.token, events: fwd.events }, { token: 'a.b', events: [{ t: 'load' }] });
-    for (const bad of [{ token: 'a.b', event: 'scroll' }, { event: 'load' }, { token: 'x'.repeat(500), event: 'load' }, { token: 'a.b', events: [] }, { token: 'a.b', events: new Array(9).fill({ t: 'pv' }) }, { token: 'a.b', events: [{ t: 'keystrokes' }] }, 'not json', 'x'.repeat(3000)]) assert.equal((await post(bad)).status, 400);
-    assert.equal((await post({ token: 'a.b', event: 'load' }, { Origin: 'https://evil.example' })).status, 403);
+    assert.deepEqual({ token: fwd.token, events: fwd.events }, { token: TOK, events: [{ t: 'load' }] });
+    for (const bad of [{ token: TOK, event: 'scroll' }, { event: 'load' }, { token: 'x'.repeat(500), event: 'load' }, { token: TOK, events: [] }, { token: TOK, events: new Array(9).fill({ t: 'pv' }) }, { token: TOK, events: [{ t: 'keystrokes' }] }, 'not json', 'x'.repeat(3000)]) assert.equal((await post(bad)).status, 400);
+    assert.equal((await post({ token: TOK, event: 'load' }, { Origin: 'https://evil.example' })).status, 403);
     assert.equal((await adsFront(req('/ads/collect'), ENV, null, stub({}))).status, 405);
+  });
+  test('a forged, foreign or stale token is stopped here: lummet-ads is never called', async () => {
+    const calls = [], pending = []; const post = (token, headers = { Origin: O }) => adsFront(req('/ads/collect', { method: 'POST', body: JSON.stringify({ token, event: 'load' }), headers }), ENV, { waitUntil: (p) => pending.push(p) }, stub({ success: true }, calls));
+    const good = mkToken('visit-ok'); assert.equal((await post(good)).status, 204); await Promise.all(pending); assert.equal(calls.length, 1);
+    const bad = [mkToken('v2', { secret: 'x'.repeat(64) }), mkToken('v3', { kid: '99999999-2222-3333-4444-555555555555' }), mkToken('v4', { exp: Date.now() - 3 * 3600 * 1000 }),
+      good.slice(0, -4) + '0000', 'a.b', good.split('.')[0], `${good.split('.')[0]}.${'0'.repeat(64)}`];
+    for (const tk of bad) assert.equal((await post(tk)).status, 400, tk.slice(0, 20));
+    await Promise.all(pending); assert.equal(calls.length, 1, 'only the good token reached lummet-ads');
+    assert.deepEqual(await tokenLooksValid(adsConfig(ENV), good), { visitId: 'visit-ok' });
+    assert.equal(await tokenLooksValid(adsConfig(ENV), mkToken('late', { exp: Date.now() - 2 * 3600 * 1000 + 60000 })) !== null, true, 'inside the 2 h engagement window it is still accepted');
+  });
+  test('a request with neither Origin nor Sec-Fetch-Site is refused; a same-origin browser POST without Origin is accepted', async () => {
+    const calls = [], pending = []; const post = (headers) => adsFront(req('/ads/collect', { method: 'POST', body: JSON.stringify({ token: mkToken('visit-origin'), event: 'load' }), headers }), ENV, { waitUntil: (p) => pending.push(p) }, stub({ success: true }, calls));
+    assert.equal((await post({})).status, 403); assert.equal((await post({ 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+    assert.equal((await post({ 'Sec-Fetch-Site': 'same-origin' })).status, 204); await Promise.all(pending); assert.equal(calls.length, 1);
+  });
+  test('one visit and one address are rate limited, so the endpoint cannot be used to flood lummet-ads', async () => {
+    const calls = [], pending = []; const post = (token, ip) => adsFront(req('/ads/collect', { method: 'POST', body: JSON.stringify({ token, event: 'load' }), headers: { Origin: O, 'CF-Connecting-IP': ip } }), ENV, { waitUntil: (p) => pending.push(p) }, stub({ success: true }, calls));
+    const tok = mkToken('visit-flood'); const codes = [];
+    for (let i = 0; i < 45; i++) codes.push((await post(tok, `10.0.0.${i % 200}`)).status);
+    await Promise.all(pending); assert.equal(codes.filter((c) => c === 204).length, 40); assert.equal(codes.filter((c) => c === 429).length, 5); assert.equal(calls.length, 40);
+    const codes2 = []; for (let i = 0; i < 125; i++) codes2.push((await post(mkToken(`visit-addr-${i}`), '10.9.9.9')).status);
+    assert.equal(codes2.filter((c) => c === 204).length, 120); assert.equal(codes2[124], 429);
+    assert.equal(allow('k', 2, 1000, 0), true); assert.equal(allow('k', 2, 1000, 1), true); assert.equal(allow('k', 2, 1000, 2), false); assert.equal(allow('k', 2, 1000, 5000), true, 'a new window');
+  });
+  test('the network hash groups IPv6 by /64 and a visit also carries yesterday\'s hash', async () => {
+    assert.equal(ipKey('2001:db8:85a3:0:0:8a2e:370:7334'), ipKey('2001:DB8:85A3::1')); assert.equal(ipKey('198.51.100.4'), '198.51.100.4');
+    const hashes = async (ip) => { const calls = []; await adsFront(req('/~Ab3dEfGh', { headers: { 'CF-Connecting-IP': ip, 'User-Agent': 'UA' } }), ENV, null, stub({ eligible: false }, calls)); return JSON.parse(calls[0].init.body); };
+    const a = await hashes('2001:db8:85a3::1'), b = await hashes('2001:db8:85a3:0:aaaa:bbbb:cccc:dddd'), c = await hashes('2001:db8:85a4::1');
+    assert.equal(a.ip_hash, b.ip_hash); assert.notEqual(a.ip_hash, c.ip_hash);
+    assert.match(a.ip_hash_prev, /^[0-9a-f]{64}$/); assert.notEqual(a.ip_hash, a.ip_hash_prev);
+  });
+  test('consent: the script waits for the visitor\'s choice when the page has the cookie banner, and does nothing without a token', async () => {
+    const page = (body) => adsInject(req('/en/news'), ENV, new Response(body, { status: 200, headers: { 'content-type': 'text/html' } })).then((r) => r.text());
+    assert.ok((await page('<html><body><script defer src="/static/js/cookie-consent.js"></script></body></html>')).includes('<script src="/ads/sdk.js" defer data-consent="required"></script>'));
+    assert.ok((await page('<html><body><p>no banner</p></body></html>')).includes('<script src="/ads/sdk.js" defer></script>'));
+    for (const needle of ["data-consent", "lummet:consent", "lummetConsent", "forget()"]) assert.ok(ADS_SDK_JS.includes(needle), needle);
   });
   test('the script tag is added to public pages only', async () => {
     const html = (u, body = '<html><body><p>x</p></body></html>', init = {}) => adsInject(req(u), ENV, new Response(body, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'content-length': '999', ...init }}));
@@ -95,6 +136,12 @@ describe('browser script and collect endpoint', () => {
     const json = new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }); assert.equal(await adsInject(req('/en/news'), ENV, json), json);
     const nf = new Response('<body></body>', { status: 404, headers: { 'content-type': 'text/html' } }); assert.equal(await adsInject(req('/en/x'), ENV, nf), nf);
     assert.equal((await html('/en/news')).headers?.get?.('content-length') ?? null, null);
+  });
+  test('failed calls are counted for the next heartbeat instead of vanishing', async () => {
+    takeFailures();
+    await callAds(adsConfig(ENV), '/v1/clicks', {}, stub({ __status: 500 })); await callAds(adsConfig(ENV), '/v1/events', {}, stub(new Error('network')));
+    assert.deepEqual(takeFailures(), { failed_calls: 2, last_failure: '/v1/events:network' });
+    assert.deepEqual(takeFailures(), { failed_calls: 0, last_failure: null }, 'reset after it is reported');
   });
   test('callAds returns null on an error status and never throws', async () => {
     assert.equal(await callAds(adsConfig(ENV), '/v1/clicks', {}, stub({ __status: 500 })), null);

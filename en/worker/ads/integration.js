@@ -14,9 +14,57 @@ async function hmacHex(secret, msg) {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg)));
 }
+/** The visitor's network as text. IPv6 is the /64 (one household or phone rotates addresses inside it). Same function as the control plane's protocol.js. */
+export function ipKey(ip) {
+  const s = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (!s.includes(":")) return s;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s); if (mapped) return mapped[1];
+  const [head, tail = null] = s.split("::");
+  const a = head ? head.split(":") : [], b = tail === null ? [] : tail ? tail.split(":") : [];
+  const groups = tail === null ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "") || "0").join(":")}::/64`;
+}
+/** Daily-rotating network hashes: today's, and yesterday's so the control plane can match a visit across one midnight. Never the raw address. */
+async function networkHashes(cfg, ip, now = new Date()) {
+  if (!ip) return { ip_hash: "", ip_hash_prev: "" };
+  const day = (d) => `${ipKey(ip)}|${d.toISOString().slice(0, 10)}`;
+  return { ip_hash: await hmacHex(cfg.secret, day(now)), ip_hash_prev: await hmacHex(cfg.secret, day(new Date(now.getTime() - 86400000))) };
+}
+
+// ---- visit tokens: the site holds the same secret as lummet-ads, so it can check a token before spending a call on it
+const TOKEN_TTL_MS = 15 * 60 * 1000, ENGAGEMENT_WINDOW_MS = 2 * 3600 * 1000;
+const unb64url = (t) => decodeURIComponent(escape(atob(t.replace(/-/g, "+").replace(/_/g, "/"))));
+/** True only for a token made for THIS site's key, correctly signed, and not older than the longest time lummet-ads still accepts events for. */
+export async function tokenLooksValid(cfg, token, now = Date.now()) {
+  if (typeof token !== "string" || token.length > 400 || !/^[A-Za-z0-9_-]+\.[0-9a-f]{64}$/.test(token)) return null;
+  const [payload, sig] = token.split(".");
+  let data; try { data = JSON.parse(unb64url(payload)); } catch (_) { return null; }
+  if (!data || data.v !== 1 || data.kid !== cfg.id || typeof data.vid !== "string" || !Number.isFinite(data.exp)) return null;
+  if (now > data.exp + ENGAGEMENT_WINDOW_MS) return null;
+  const expected = await hmacHex(cfg.secret, `adnet-token\n${payload}`);
+  let diff = expected.length ^ sig.length; for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ (sig.charCodeAt(i) || 0);
+  return diff === 0 ? { visitId: data.vid } : null;
+}
+
+// ---- rate limit for /ads/collect. In memory, per Worker instance: it does not need to be exact, it only has to stop one visit or one address
+// from turning this endpoint into a stream of calls to lummet-ads. A real visit sends a handful of messages.
+const BUCKETS = new Map();
+export function allow(key, limit, windowMs, now = Date.now()) {
+  if (BUCKETS.size > 5000) for (const [k, b] of BUCKETS) if (now - b.start > b.windowMs) BUCKETS.delete(k);
+  const b = BUCKETS.get(key);
+  if (!b || now - b.start > windowMs) { BUCKETS.set(key, { start: now, n: 1, windowMs }); return true; }
+  return ++b.n <= limit;
+}
+export const VISIT_LIMIT = 40, VISIT_WINDOW_MS = 10 * 60 * 1000, ADDRESS_LIMIT = 120, ADDRESS_WINDOW_MS = 60 * 1000;
+
 const MARK = /^(.*)\/~([0-9A-Za-z]{4,16})\/?$/;
 const CALL_TIMEOUT_MS = 2500;
 let lastBeat = 0;
+// Calls to lummet-ads that failed (error status, timeout, network) since the last heartbeat. Nothing is lost silently: each one is logged, and the
+// heartbeat tells lummet-ads how many there were, so staff see "N failed calls" next to the site's key instead of finding out from missing earnings.
+let failedCalls = 0, lastFailure = null;
+const noteFailure = (path, why) => { failedCalls += 1; lastFailure = `${path}:${why}`; try { console.error(JSON.stringify({ event: "ads_call_failed", path, why })); } catch (_) { /* logging is best effort */ } };
+export function takeFailures() { const out = { failed_calls: failedCalls, last_failure: lastFailure }; failedCalls = 0; lastFailure = null; return out; }
 
 export function adsConfig(env) {
   const id = String(env?.ADS_INTEGRATION_ID || ""), secret = String(env?.ADS_SECRET || ""), base = String(env?.ADS_BASE_URL || "").replace(/\/+$/, "");
@@ -31,8 +79,9 @@ export async function callAds(cfg, path, payload, fetchImpl = fetch) {
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
   try {
     const res = await fetchImpl(cfg.base + path, { method: "POST", body, signal: ctrl.signal, headers: { "content-type": "application/json", "X-Ads-Integration": cfg.id, "X-Ads-Timestamp": ts, "X-Ads-Nonce": nonce, "X-Ads-Signature": sig } });
-    return res.ok ? await res.json() : null;
-  } catch (_) { return null; } finally { clearTimeout(timer); }
+    if (!res.ok) { noteFailure(path, res.status); return null; }
+    return await res.json();
+  } catch (e) { noteFailure(path, e && e.name === "AbortError" ? "timeout" : "network"); return null; } finally { clearTimeout(timer); }
 }
 
 const num = (v, hi) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(0, Math.trunc(Number(v)))) : 0);
@@ -57,19 +106,25 @@ export async function adsFront(request, env, ctx, fetchImpl = fetch) {
   const cfg = adsConfig(env);
   if (!cfg) return null;
   const url = new URL(request.url);
-  if (Date.now() - lastBeat > 3600000) { lastBeat = Date.now(); const beat = callAds(cfg, "/v1/heartbeat", { template_version: String(env.TEMPLATE_VERSION || "unknown").slice(0, 40) }, fetchImpl); try { ctx?.waitUntil?.(beat); } catch (_) { /* no ctx */ } }
+  if (Date.now() - lastBeat > 3600000) { lastBeat = Date.now(); const beat = callAds(cfg, "/v1/heartbeat", { template_version: String(env.TEMPLATE_VERSION || "unknown").slice(0, 40), ...takeFailures() }, fetchImpl); try { ctx?.waitUntil?.(beat); } catch (_) { /* no ctx */ } }
 
   if (url.pathname === "/ads/sdk.js" && request.method === "GET") return new Response(ADS_SDK_JS, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=3600" } });
 
   if (url.pathname === "/ads/collect") {
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
-    const origin = request.headers.get("Origin");
+    // Only this site's own pages may post here. A browser always sends Origin (or Sec-Fetch-Site) on a POST; a request with neither is a script.
+    const origin = request.headers.get("Origin"), fetchSite = request.headers.get("Sec-Fetch-Site");
     if (origin && origin !== "null") { try { if (new URL(origin).host !== url.host) return new Response(null, { status: 403 }); } catch (_) { return new Response(null, { status: 403 }); } }
+    else if (fetchSite !== "same-origin") return new Response(null, { status: 403 });
+    const ip = request.headers.get("CF-Connecting-IP") || "";
+    if (!allow(`addr:${ip || "none"}`, ADDRESS_LIMIT, ADDRESS_WINDOW_MS)) return new Response(null, { status: 429, headers: { "retry-after": "60" } });
     let body = null; try { const t = await request.text(); body = t.length <= 2048 ? JSON.parse(t) : null; } catch (_) { body = null; }
     const events = cleanEvents(body);
     if (!events || typeof body.token !== "string" || body.token.length > 400) return new Response(null, { status: 400 });
-    const ip = request.headers.get("CF-Connecting-IP") || "";
-    const work = callAds(cfg, "/v1/events", { token: body.token, events, ip_hash: ip ? await hmacHex(cfg.secret, `${ip}|${new Date().toISOString().slice(0, 10)}`) : "" }, fetchImpl);
+    const tok = await tokenLooksValid(cfg, body.token);
+    if (!tok) return new Response(null, { status: 400 });                         // forged, for another site, or too old: lummet-ads is never called
+    if (!allow(`visit:${tok.visitId}`, VISIT_LIMIT, VISIT_WINDOW_MS)) return new Response(null, { status: 429, headers: { "retry-after": "60" } });
+    const work = callAds(cfg, "/v1/events", { token: body.token, events, ...(await networkHashes(cfg, ip)) }, fetchImpl);
     try { ctx?.waitUntil?.(work); } catch (_) { await work; }
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
@@ -81,7 +136,7 @@ export async function adsFront(request, env, ctx, fetchImpl = fetch) {
   const cf = request.cf || {};
   const answer = await callAds(cfg, "/v1/clicks", {
     code: m[2], country: cf.country || request.headers.get("CF-IPCountry") || "", continent: cf.continent || "",
-    ip_hash: ip ? await hmacHex(cfg.secret, `${ip}|${new Date().toISOString().slice(0, 10)}`) : "",
+    ...(await networkHashes(cfg, ip)),
     ua: String(request.headers.get("User-Agent") || "").slice(0, 300), referrer: String(request.headers.get("Referer") || "").slice(0, 300),
     asn: cf.asn ?? null, bot_score: cf.botManagement?.score ?? null, verified_bot: cf.botManagement?.verifiedBot === true,
     prefetch: /prefetch|prerender/i.test(`${request.headers.get("Sec-Purpose") || ""} ${request.headers.get("Purpose") || ""} ${request.headers.get("X-Purpose") || ""}`) || request.headers.get("X-Moz") === "prefetch"
@@ -98,5 +153,7 @@ export async function adsInject(request, env, response) {
   const text = await response.text();
   const i = text.lastIndexOf("</body>");
   const headers = new Headers(response.headers); headers.delete("content-length"); headers.delete("content-encoding");
-  return new Response(i === -1 ? text : `${text.slice(0, i)}<script src="/ads/sdk.js" defer></script>${text.slice(i)}`, { status: response.status, statusText: response.statusText, headers });
+  // When this page also loads the cookie-consent banner, the script waits for the visitor's choice before it sends anything.
+  const gate = text.includes("/static/js/cookie-consent.js") ? ' data-consent="required"' : "";
+  return new Response(i === -1 ? text : `${text.slice(0, i)}<script src="/ads/sdk.js" defer${gate}></script>${text.slice(i)}`, { status: response.status, statusText: response.statusText, headers });
 }

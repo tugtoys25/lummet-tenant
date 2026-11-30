@@ -15,6 +15,7 @@
     document.cookie = "lm_consent=" + v + "; Max-Age=" + (180 * 86400) + "; Path=/; SameSite=Lax" + secure;
   }
   function apply(v) {
+    window.lummetConsent = v; // read by other scripts that must wait for the choice (the Partner Ads script)
     try { if (typeof window.gtag === "function") window.gtag("consent", "update", { analytics_storage: v, ad_storage: v, ad_user_data: v, ad_personalization: v }); } catch (e) { /* analytics is optional */ }
     try { document.dispatchEvent(new CustomEvent("lummet:consent", { detail: { analytics: v === "granted" } })); } catch (e) { /* old browser */ }
   }
