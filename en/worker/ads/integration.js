@@ -71,18 +71,36 @@ export function adsConfig(env) {
   return /^[0-9a-f-]{36}$/.test(id) && secret.length >= 32 && /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(base) ? { id, secret, base } : null;
 }
 
-/** Signed POST to lummet-ads: `${METHOD}\n${PATH}\n${TIMESTAMP_MS}\n${NONCE}\n${SHA256_HEX(BODY)}`, HMAC-SHA256 with the key's secret. */
-export async function callAds(cfg, path, payload, fetchImpl = fetch) {
+/**
+ * Signed POST to lummet-ads: `${METHOD}\n${PATH}\n${TIMESTAMP_MS}\n${NONCE}\n${SHA256_HEX(BODY)}`, HMAC-SHA256 with the key's secret.
+ *
+ * `attempts` > 1 retries what is worth retrying (a network error, a timeout, 429 or a 5xx) with the SAME signed request, after the pauses in
+ * `delaysMs`. lummet-ads gives the nonce back when it fails on its side, and keeps it when the work was done, so:
+ *   - the first attempt failed before the work      -> the retry is accepted and does the work once;
+ *   - the first attempt worked but the answer lost  -> the retry is refused as replayed_request, which on a retry means "already delivered".
+ * Other 4xx answers are permanent (a bad key, a bad body) and are not retried. Failures are counted once per call, not once per attempt.
+ */
+export async function callAds(cfg, path, payload, fetchImpl = fetch, { attempts = 1, delaysMs = [], sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const body = JSON.stringify(payload);
   const ts = String(Date.now()), nonce = crypto.randomUUID().replace(/-/g, "");
   const sig = await hmacHex(cfg.secret, `POST\n${path}\n${ts}\n${nonce}\n${await sha256Hex(body)}`);
-  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
-  try {
-    const res = await fetchImpl(cfg.base + path, { method: "POST", body, signal: ctrl.signal, headers: { "content-type": "application/json", "X-Ads-Integration": cfg.id, "X-Ads-Timestamp": ts, "X-Ads-Nonce": nonce, "X-Ads-Signature": sig } });
-    if (!res.ok) { noteFailure(path, res.status); return null; }
-    return await res.json();
-  } catch (e) { noteFailure(path, e && e.name === "AbortError" ? "timeout" : "network"); return null; } finally { clearTimeout(timer); }
+  let why = "network";
+  for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+    if (attempt > 0) await sleep(delaysMs[attempt - 1] ?? delaysMs[delaysMs.length - 1] ?? 500);
+    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+    try {
+      const res = await fetchImpl(cfg.base + path, { method: "POST", body, signal: ctrl.signal, headers: { "content-type": "application/json", "X-Ads-Integration": cfg.id, "X-Ads-Timestamp": ts, "X-Ads-Nonce": nonce, "X-Ads-Signature": sig } });
+      if (res.ok) return await res.json();
+      if (res.status === 401 && attempt > 0) { const j = await res.json().catch(() => null); if (j && j.error === "replayed_request") return { success: true, replayed: true }; }
+      why = res.status;
+      if (res.status < 500 && res.status !== 429) break;            // permanent: do not retry
+    } catch (e) { why = e && e.name === "AbortError" ? "timeout" : "network"; } finally { clearTimeout(timer); }
+  }
+  noteFailure(path, why);
+  return null;
 }
+/** Browser events are the part that must not be lost: three attempts, 0.3 s and 1.2 s apart, in the background after the visitor has been answered. */
+export const EVENT_RETRY = { attempts: 3, delaysMs: [300, 1200] };
 
 const num = (v, hi) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(0, Math.trunc(Number(v)))) : 0);
 /** The browser message, reduced to the few fields the protocol accepts. Anything else is dropped; a bad shape returns null. */
@@ -106,7 +124,7 @@ export async function adsFront(request, env, ctx, fetchImpl = fetch) {
   const cfg = adsConfig(env);
   if (!cfg) return null;
   const url = new URL(request.url);
-  if (Date.now() - lastBeat > 3600000) { lastBeat = Date.now(); const beat = callAds(cfg, "/v1/heartbeat", { template_version: String(env.TEMPLATE_VERSION || "unknown").slice(0, 40), ...takeFailures() }, fetchImpl); try { ctx?.waitUntil?.(beat); } catch (_) { /* no ctx */ } }
+  if (Date.now() - lastBeat > 3600000) { lastBeat = Date.now(); const beat = callAds(cfg, "/v1/heartbeat", { template_version: String(env.TEMPLATE_VERSION || "unknown").slice(0, 40), ...takeFailures() }, fetchImpl, { attempts: 2, delaysMs: [1000] }); try { ctx?.waitUntil?.(beat); } catch (_) { /* no ctx */ } }
 
   if (url.pathname === "/ads/sdk.js" && request.method === "GET") return new Response(ADS_SDK_JS, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=3600" } });
 
@@ -124,7 +142,7 @@ export async function adsFront(request, env, ctx, fetchImpl = fetch) {
     const tok = await tokenLooksValid(cfg, body.token);
     if (!tok) return new Response(null, { status: 400 });                         // forged, for another site, or too old: lummet-ads is never called
     if (!allow(`visit:${tok.visitId}`, VISIT_LIMIT, VISIT_WINDOW_MS)) return new Response(null, { status: 429, headers: { "retry-after": "60" } });
-    const work = callAds(cfg, "/v1/events", { token: body.token, events, ...(await networkHashes(cfg, ip)) }, fetchImpl);
+    const work = callAds(cfg, "/v1/events", { token: body.token, events, ...(await networkHashes(cfg, ip)) }, fetchImpl, EVENT_RETRY);
     try { ctx?.waitUntil?.(work); } catch (_) { await work; }
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
