@@ -143,6 +143,24 @@ describe('browser script and collect endpoint', () => {
     assert.deepEqual(takeFailures(), { failed_calls: 2, last_failure: '/v1/events:network' });
     assert.deepEqual(takeFailures(), { failed_calls: 0, last_failure: null }, 'reset after it is reported');
   });
+  test('events are retried with the same signature; a replay on a retry means it already arrived; permanent errors are not retried', async () => {
+    takeFailures(); const cfg = adsConfig(ENV);
+    const seq = (answers) => { const calls = []; let i = 0; const f = async (url, init) => { calls.push(init.headers); const a = answers[Math.min(i++, answers.length - 1)]; if (a instanceof Error) throw a; return new Response(JSON.stringify(a.body ?? {}), { status: a.status }); }; return { f, calls }; };
+    const noSleep = { sleep: async () => {} };
+    let r = seq([new Error('net'), { status: 503 }, { status: 200, body: { success: true } }]);
+    assert.deepEqual(await callAds(cfg, '/v1/events', { a: 1 }, r.f, { attempts: 3, delaysMs: [1, 1], ...noSleep }), { success: true }); assert.equal(r.calls.length, 3);
+    assert.equal(new Set(r.calls.map((h) => h['X-Ads-Nonce'])).size, 1, 'same nonce'); assert.equal(new Set(r.calls.map((h) => h['X-Ads-Signature'])).size, 1, 'same signature');
+    assert.deepEqual(takeFailures(), { failed_calls: 0, last_failure: null }, 'a call that got through is not a failure');
+    r = seq([new Error('timeout lost the answer'), { status: 401, body: { success: false, error: 'replayed_request' } }]);
+    assert.deepEqual(await callAds(cfg, '/v1/events', {}, r.f, { attempts: 3, delaysMs: [1], ...noSleep }), { success: true, replayed: true }); assert.equal(r.calls.length, 2);
+    r = seq([{ status: 401, body: { error: 'bad_signature' } }]);
+    assert.equal(await callAds(cfg, '/v1/events', {}, r.f, { attempts: 3, ...noSleep }), null); assert.equal(r.calls.length, 1, 'a 4xx is permanent');
+    r = seq([{ status: 401, body: { error: 'replayed_request' } }]);
+    assert.equal(await callAds(cfg, '/v1/clicks', {}, r.f, { attempts: 1 }), null, 'a replay on the FIRST attempt is not success');
+    takeFailures(); r = seq([{ status: 500 }]);
+    assert.equal(await callAds(cfg, '/v1/events', {}, r.f, { attempts: 3, delaysMs: [1], ...noSleep }), null); assert.equal(r.calls.length, 3);
+    assert.deepEqual(takeFailures(), { failed_calls: 1, last_failure: '/v1/events:500' }, 'one failure per call, not per attempt');
+  });
   test('callAds returns null on an error status and never throws', async () => {
     assert.equal(await callAds(adsConfig(ENV), '/v1/clicks', {}, stub({ __status: 500 })), null);
     assert.equal(await callAds(adsConfig(ENV), '/v1/clicks', {}, stub(new Error('x'))), null);
