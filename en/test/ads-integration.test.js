@@ -4,7 +4,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { adsConfig, adsFront, adsInject, callAds, ipKey, tokenLooksValid, allow, takeFailures } from '../worker/ads/integration.js';
+import { forwardIp, adsConfig, adsFront, adsInject, callAds, ipKey, tokenLooksValid, allow, takeFailures } from '../worker/ads/integration.js';
 import { ADS_SDK_JS } from '../worker/ads/sdk.js';
 
 const ENV = { ADS_BASE_URL: 'https://ads.example.net', ADS_INTEGRATION_ID: '11111111-2222-3333-4444-555555555555', ADS_SECRET: 's'.repeat(64) };
@@ -39,7 +39,9 @@ describe('tracking links', () => {
     const click = calls.find((c) => c.url.endsWith('/v1/clicks'));
     const body = JSON.parse(click.init.body);
     assert.equal(body.code, 'Ab3dEfGh'); assert.equal(body.referrer, 'https://news.example.org/x'); assert.match(body.ip_hash, /^[0-9a-f]{64}$/);
-    assert.ok(!click.init.body.includes('9.9.9.9'), 'the raw address is never sent');
+    assert.equal(body.ip, '9.9.9.9', 'the address goes on the click call only, for one lookup by lummet-ads');
+    assert.equal(forwardIp({ ADS_FORWARD_IP: 'off' }, '9.9.9.9').ip, undefined, 'a site can keep it local');
+    assert.deepEqual(forwardIp(ENV, ''), {});
     const h = click.init.headers;
     assert.equal(h['X-Ads-Integration'], ENV.ADS_INTEGRATION_ID); assert.match(h['X-Ads-Signature'], /^[0-9a-f]{64}$/); assert.match(h['X-Ads-Nonce'], /^[0-9a-f]{32}$/);
     assert.ok(!JSON.stringify(h).includes(ENV.ADS_SECRET), 'the secret never leaves the Worker');
@@ -110,6 +112,7 @@ describe('browser script and collect endpoint', () => {
     const tok = mkToken('visit-flood'); const codes = [];
     for (let i = 0; i < 45; i++) codes.push((await post(tok, `10.0.0.${i % 200}`)).status);
     await Promise.all(pending); assert.equal(codes.filter((c) => c === 204).length, 40); assert.equal(codes.filter((c) => c === 429).length, 5); assert.equal(calls.length, 40);
+    assert.ok(calls.every((c) => !/"ip":|10\.0\.0\./.test(c.init.body)), 'browser events never carry the raw address');
     const codes2 = []; for (let i = 0; i < 125; i++) codes2.push((await post(mkToken(`visit-addr-${i}`), '10.9.9.9')).status);
     assert.equal(codes2.filter((c) => c === 204).length, 120); assert.equal(codes2[124], 429);
     assert.equal(allow('k', 2, 1000, 0), true); assert.equal(allow('k', 2, 1000, 1), true); assert.equal(allow('k', 2, 1000, 2), false); assert.equal(allow('k', 2, 1000, 5000), true, 'a new window');

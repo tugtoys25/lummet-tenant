@@ -25,6 +25,12 @@ export function ipKey(ip) {
   return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "") || "0").join(":")}::/64`;
 }
 /** Daily-rotating network hashes: today's, and yesterday's so the control plane can match a visit across one midnight. Never the raw address. */
+/**
+ * The visitor address, for ONE lookup by lummet-ads (VPN / proxy detection). Sent only on the click call, inside the signed HTTPS request, and
+ * never stored by lummet-ads. Set ADS_FORWARD_IP to "off" on a site to keep the address on the site (the lookup is then skipped for its clicks).
+ */
+export const forwardIp = (env, ip) => (String(env?.ADS_FORWARD_IP || "").toLowerCase() === "off" || !ip ? {} : { ip: String(ip).slice(0, 45) });
+
 async function networkHashes(cfg, ip, now = new Date()) {
   if (!ip) return { ip_hash: "", ip_hash_prev: "" };
   const day = (d) => `${ipKey(ip)}|${d.toISOString().slice(0, 10)}`;
@@ -155,6 +161,7 @@ export async function adsFront(request, env, ctx, fetchImpl = fetch) {
   const answer = await callAds(cfg, "/v1/clicks", {
     code: m[2], country: cf.country || request.headers.get("CF-IPCountry") || "", continent: cf.continent || "",
     ...(await networkHashes(cfg, ip)),
+    ...forwardIp(env, ip),
     ua: String(request.headers.get("User-Agent") || "").slice(0, 300), referrer: String(request.headers.get("Referer") || "").slice(0, 300),
     asn: cf.asn ?? null, bot_score: cf.botManagement?.score ?? null, verified_bot: cf.botManagement?.verifiedBot === true,
     prefetch: /prefetch|prerender/i.test(`${request.headers.get("Sec-Purpose") || ""} ${request.headers.get("Purpose") || ""} ${request.headers.get("X-Purpose") || ""}`) || request.headers.get("X-Moz") === "prefetch"
