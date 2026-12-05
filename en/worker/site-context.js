@@ -4,6 +4,7 @@
 
 import { getSiteSettings } from "./site-settings.js";
 import { getLayout, publicUrl } from "./url-layout.js";
+import { resolveLummetAiHost } from "./lummet/host.js";
 
 export async function getSiteContext(request, env) {
 
@@ -72,9 +73,12 @@ export async function getSiteContext(request, env) {
     requestUrl.hostname;
 
   // Lummet belongs to the tenant
-  if (hostname.startsWith("lummet.")) {
-    hostname =
-      hostname.slice("lummet.".length);
+  // (ai.lummet.<ext> belongs to lummet.<ext>; lummet.<ext> itself is a website and is left as it is)
+  {
+    const aiHost = resolveLummetAiHost(hostname);
+    if (aiHost.isAi) {
+      hostname = aiHost.siteHost;
+    }
   }
 
   const origin =

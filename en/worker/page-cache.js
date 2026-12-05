@@ -19,6 +19,7 @@ import { eventCapture, logEvent } from "./database/analytics.js";
 import { geoEngine } from "./geo.js";
 import { versionAssetUrls } from "./static-assets.js";
 import { ASSET_VERSION } from "./asset-version.js";
+import { resolveLummetAiHost } from "./lummet/host.js";
 
 export const PAGE_CACHE_CFG = {
   FRESH_SECONDS: 1800, // serve without refreshing inside this window (admin saves retire pages at once anyway)
@@ -86,7 +87,7 @@ export function isCacheableRequest(request, routeType) {
   if (!CACHEABLE.has(routeType)) return false;
   let url;
   try { url = new URL(request.url); } catch { return false; }
-  if (url.hostname.startsWith("lummet.")) return false;
+  if (resolveLummetAiHost(url.hostname).isAi) return false;
   // A draft preview must never be stored or answered from the shared page cache.
   if (/(?:^|;\s*)cfg_preview=/.test(request.headers.get("cookie") || "")) return false;
   // A signed-in reader (membership) may be shown members-only text: such a page must never be stored or answered from the shared cache.
