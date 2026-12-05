@@ -3,6 +3,7 @@ import { ROUTE_GROUPS } from "./routes/index.js";
 import { getRoute } from "../routes.js";
 import { getSiteContext } from "../site-context.js";
 import { handleLummetRequest } from "../lummet/router.js";
+import { resolveLummetAiHost } from "../lummet/host.js";
 import { render404 } from "../controllers.js";
 import { runScheduled } from "./scheduled.js";
 import { loadProfile } from "../site-profile/store.js";
@@ -18,7 +19,7 @@ const appWorker = {
 
     // ── Check if this is the Lummet subdomain ──
     // ── Check if this is the tenant's Lummet subdomain ──
-    if (url.hostname.startsWith("lummet.")) {
+    if (resolveLummetAiHost(url.hostname).isAi) {
       const lummetResponse = await handleLummetRequest(request, env, ctx);
 
       if (lummetResponse) {

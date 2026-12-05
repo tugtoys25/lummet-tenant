@@ -8,6 +8,7 @@
 
 import { hashIP } from "./security.js";
 import { rateGate } from "./rate.js";
+import { resolveLummetAiHost } from "../lummet/host.js";
 
 export const FEEDBACK_KEEP_DAYS = 180;
 const clip = (v, n) => String(v == null ? "" : v).trim().slice(0, n);
@@ -15,7 +16,7 @@ const json = (d, status = 200) => new Response(JSON.stringify(d), { status, head
 
 /** Which entrance a request came from, decided by the server from the address: the lummet.<domain> page or the widget. */
 export function feedbackSource(request) {
-  try { return new URL(request.url).hostname.toLowerCase().startsWith("lummet.") ? "subdomain" : "widget"; } catch (_) { return "widget"; }
+  try { return resolveLummetAiHost(new URL(request.url).hostname).isAi ? "subdomain" : "widget"; } catch (_) { return "widget"; }
 }
 
 /** POST /api/v1/ai/feedback  { session_id, rating: 'up'|'down', reason? } -- public, like the chat itself. */

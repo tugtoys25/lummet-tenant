@@ -1,3 +1,5 @@
+import { isLummetBrandHost } from "../lummet/host.js";
+
 // ── Turnstile verification ──
 
 export async function verifyTurnstile(token, env) {
@@ -96,6 +98,9 @@ export function getCookieDomain(request) {
       return null;
     }
     if (hostname.startsWith("www.")) hostname = hostname.slice(4);
+    // lummet.<extension> is the brand's own domain: its siblings (<site>.lummet.app) are other customers' sites, so the
+    // cookie stays on this host only. Every other host keeps the shared-with-its-lummet-subdomain cookie as before.
+    if (isLummetBrandHost(hostname)) return null;
     return `.${hostname}`;
   } catch {
     return null;

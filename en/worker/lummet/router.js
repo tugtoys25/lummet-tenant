@@ -19,6 +19,7 @@ import {
   handleBulkReviews
 } from './admin-api.js';
 import { getSiteContext } from "../site-context.js";
+import { resolveLummetAiHost } from "./host.js";
 import { resolveAiTopic, fillLummetPage } from "../ai/site-topic.js";
 
 /**
@@ -44,7 +45,8 @@ export async function handleLummetRequest(request, env, ctx) {
   //   lummet.freewin.xyz
   //   ^^^^^^
   //
-  if (!hostname.startsWith("lummet.")) {
+  // lummet.<host> as before; ai.lummet.<ext> for the brand's own domain (lummet.<ext> itself is a normal website).
+  if (!resolveLummetAiHost(hostname).isAi) {
     return null;
   }
 

@@ -30,7 +30,10 @@ function getSafeRedirectParam() {
   // Absolute URL back to lummet.<this-hostname>, https only.
   try {
     const target = new URL(value);
-    if (target.protocol === "https:" && target.hostname === `lummet.${window.location.hostname}`) {
+    // (same list as worker/lummet/host.js: on lummet.<extension> the AI is ai.<that host>, not lummet.<that host>)
+    const brandApex = /^lummet\.(?:(?!(?:localhost|test|local|invalid|example|internal)$)[a-z0-9-]+|(?:co|com|org|net|gov|edu|ac|or|ne|go|gob|mil|ltd|plc|nom|sch|me)\.[a-z]{2})$/.test(window.location.hostname);
+    const aiHost = brandApex ? `ai.${window.location.hostname}` : `lummet.${window.location.hostname}`;
+    if (target.protocol === "https:" && target.hostname === aiHost) {
       return target.href;
     }
   } catch {}
